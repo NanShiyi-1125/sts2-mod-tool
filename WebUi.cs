@@ -360,6 +360,32 @@ public static class WebUi
                     finally { try { File.Delete(tmp); } catch { } }
                     return;
                 }
+                case "/api/uninstall":
+                {
+                    var folder = req.QueryString["folder"] ?? "";
+                    if (folder.Length == 0 || folder.Contains('/') || folder.Contains('\\') || folder.Contains("..") || folder.StartsWith('.'))
+                    {
+                        await WriteJsonAsync(ctx, new { ok = false, error = "非法目录名" });
+                        return;
+                    }
+                    var dir = Path.Combine(_modsDir, folder);
+                    if (!Directory.Exists(dir))
+                    {
+                        await WriteJsonAsync(ctx, new { ok = false, error = "目录不存在" });
+                        return;
+                    }
+                    var trash = Path.Combine(_modsDir, ".trash");
+                    Directory.CreateDirectory(trash);
+                    var dest = Path.Combine(trash, folder + "-" + DateTime.Now.ToString("yyyyMMddHHmmss"));
+                    Directory.Move(dir, dest);
+                    var st = LoadState();
+                    foreach (var k in st.Where(kv => string.Equals(kv.Value.Folder, folder, StringComparison.OrdinalIgnoreCase)).Select(kv => kv.Key).ToList())
+                        st.Remove(k);
+                    SaveState(st);
+                    Log($"删除 mod：{folder}（已移到 mods/.trash）");
+                    await WriteJsonAsync(ctx, new { ok = true });
+                    return;
+                }
                 case "/api/installed":
                 {
                     var inst = await GetInstalledAsync();
@@ -828,7 +854,10 @@ main{padding:18px 20px}
 .card .row{display:flex;justify-content:space-between;align-items:center;margin-top:auto}
 .card .s{color:#8b949e;font-size:12px}
 .card .missing{color:#f0883e;font-size:12px}
-.inst{display:flex;justify-content:space-between;padding:8px 12px;border:1px solid #21262d;border-radius:8px;margin-bottom:8px;background:#161b22}
+.inst{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;border:1px solid #21262d;border-radius:8px;margin-bottom:8px;background:#161b22}
+.inst .acts{display:flex;gap:6px;flex:none}
+.inst .acts button{padding:4px 10px;font-size:12px}
+.ghost.danger{color:#f85149;border-color:#f8514955}
 #status{color:#8b949e;font-size:12px}
 .mask{position:fixed;inset:0;background:rgba(1,4,9,.55);opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
 .mask.open{opacity:1;pointer-events:auto}
@@ -986,7 +1015,22 @@ async function loadInstalled(){
  installed=new Set(arr.map(x=>x.id).filter(Boolean));
  try{const u=await fetch('/api/updates');updates=new Set(Object.keys(await u.json()));}catch(e){}
  if(lastItems.length)document.getElementById('list').innerHTML=lastItems.map(card).join('');
- document.getElementById('installed').innerHTML='<h2 style="font-size:14px;color:#8b949e;margin:0 0 8px">已安装的 MOD（'+arr.length+'）</h2>'+arr.map(x=>`<div class="inst"><div><b>${esc(x.title)}</b> <span style="color:#8b949e">mods/${esc(x.folder)}</span>${x.local?' <span class="missing">本地（无法在线安装）</span>':(x.manual?' <span class="missing">手动安装</span>':'')}</div><div style="color:#8b949e;font-size:12px">${esc(x.version||'')}</div></div>`).join('')||'<div style="color:#8b949e">没有已安装的 MOD</div>';
+ document.getElementById('installed').innerHTML='<h2 style="font-size:14px;color:#8b949e;margin:0 0 8px">已安装的 MOD（'+arr.length+'）</h2>'+arr.map(x=>`<div class="inst"><div><b>${esc(x.title)}</b> <span style="color:#8b949e">mods/${esc(x.folder)}</span>${x.local?' <span class="missing">本地（无法在线安装）</span>':(x.manual?' <span class="missing">手动安装</span>':'')}<div style="color:#8b949e;font-size:12px;margin-top:2px">${esc(x.version||'')}</div></div><div class="acts">${x.id?`<button class="ghost" onclick="updateOne('${esc(x.id)}','${esc(x.folder)}',this)">更新</button>`:''}<button class="ghost danger" onclick="removeMod('${esc(x.folder)}',this)">删除</button></div></div>`).join('')||'<div style="color:#8b949e">没有已安装的 MOD</div>';
+}
+async function updateOne(id,folder,btn){
+ if(btn){btn.disabled=true;btn.textContent='更新中'}
+ const c=document.getElementById('conc').value||8;
+ await fetch('/api/install?id='+encodeURIComponent(id)+'&c='+c,{method:'POST'});
+ toggleTasks(true);
+ setTimeout(()=>{refreshInstalled();loadInstalled();},1500);
+}
+async function removeMod(folder,btn){
+ if(!confirm('删除 mods/'+folder+' ？\n文件会先移到 mods/.trash，需要时可以手动恢复'))return;
+ if(btn)btn.disabled=true;
+ const r=await fetch('/api/uninstall?folder='+encodeURIComponent(folder),{method:'POST'});
+ const d=await r.json();
+ if(!d.ok){alert('删除失败：'+(d.error||''));if(btn)btn.disabled=false;return}
+ refreshInstalled();loadInstalled();
 }
 async function showInstalled(){
  const d=document.getElementById('installed');d.style.display=d.style.display==='none'?'block':'none';if(d.style.display==='block')await loadInstalled();
