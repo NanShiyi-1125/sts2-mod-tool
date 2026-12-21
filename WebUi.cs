@@ -1,0 +1,791 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+
+namespace Sts2Tool;
+
+public class WebInstalled
+{
+    public string Id { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string Folder { get; set; } = "";
+    public string Version { get; set; } = "";
+    public bool Manual { get; set; }
+}
+
+public class TaskInfo
+{
+    public string Id { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string Status { get; set; } = "queued";
+    public long Done { get; set; }
+    public long Total { get; set; }
+    public string Message { get; set; } = "";
+    public string Time { get; set; } = "";
+    public List<string> Deps { get; set; } = new();
+}
+
+public static class WebUi
+{
+    private static readonly ConcurrentDictionary<string, TaskInfo> Tasks = new();
+    private static readonly List<string> TaskOrder = new();
+    private static string _logFile = "";
+
+    private static void Log(string msg)
+    {
+        var line = $"[{DateTime.Now:HH:mm:ss}] {msg}";
+        try { Console.WriteLine(line); } catch { }
+        try { if (_logFile.Length > 0) File.AppendAllText(_logFile, line + Environment.NewLine); } catch { }
+    }
+    private static readonly object TaskLock = new();
+
+    private static string DecodePreview(string previewUrl)
+    {
+        if (string.IsNullOrWhiteSpace(previewUrl)) return "";
+        try
+        {
+            var trimmed = previewUrl.TrimEnd('/');
+            var b64 = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+            b64 = b64.Replace('-', '+').Replace('_', '/');
+            b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+            return Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+        }
+        catch { return ""; }
+    }
+    private static readonly SupplyApi Api = new();
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static string _modsDir = "";
+    private static string _stateFile = "";
+    private static string _cacheFile = "";
+    private static List<ModItem>? _mods;
+    private static readonly object Lock = new();
+
+    public static async Task RunAsync(string modsDir)
+    {
+        _modsDir = modsDir;
+        _stateFile = Path.Combine(_modsDir, ".sts2-tool.json");
+        _cacheFile = Path.Combine(_modsDir, ".sts2-list-cache.json");
+        _logFile = Path.Combine(_modsDir, ".sts2-tool.log");
+        _historyFile = Path.Combine(_modsDir, ".sts2-history.json");
+        SteamPipe.LogSink = Log;
+
+        var port = 25873;
+        var listener = new HttpListener();
+        for (int i = 0; i < 20; i++)
+        {
+            listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            try { listener.Start(); break; }
+            catch { port++; }
+        }
+
+        var url = $"http://127.0.0.1:{port}/";
+        Console.WriteLine($"界面已启动：{url}");
+        Console.WriteLine("关闭本窗口即退出。");
+        try
+        {
+            if (OperatingSystem.IsWindows()) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            else if (OperatingSystem.IsMacOS()) System.Diagnostics.Process.Start("open", url);
+        }
+        catch { }
+
+        _ = Task.Run(async () => { try { await GetAllModsAsync(); } catch { } });
+
+        while (listener.IsListening)
+        {
+            HttpListenerContext ctx;
+            try { ctx = await listener.GetContextAsync(); } catch { break; }
+            _ = Task.Run(() => HandleAsync(ctx));
+        }
+    }
+
+    private static async Task HandleAsync(HttpListenerContext ctx)
+    {
+        var req = ctx.Request;
+        var path = req.Url!.AbsolutePath;
+        try
+        {
+            switch (path)
+            {
+                case "/":
+                    await WriteHtmlAsync(ctx, PageHtml);
+                    return;
+                case "/icon.png":
+                {
+                    using var st = typeof(WebUi).Assembly.GetManifestResourceStream("icon.png");
+                    if (st == null) { ctx.Response.StatusCode = 404; ctx.Response.Close(); return; }
+                    using var ms = new MemoryStream();
+                    await st.CopyToAsync(ms);
+                    var b = ms.ToArray();
+                    ctx.Response.ContentType = "image/png";
+                    ctx.Response.ContentLength64 = b.Length;
+                    await ctx.Response.OutputStream.WriteAsync(b);
+                    ctx.Response.Close();
+                    return;
+                }
+                case "/api/mods":
+                {
+                    var page = int.TryParse(req.QueryString["page"], out var p0) && p0 > 0 ? p0 : 1;
+                    var size = int.TryParse(req.QueryString["size"], out var s0) && s0 > 0 ? Math.Min(s0, 60) : 60;
+                    var query = req.QueryString["query"] ?? "";
+                    var result = await Api.GetModsAsync(page, size, query);
+                    await WriteJsonAsync(ctx, new
+                    {
+                        total = result.Total,
+                        totalPages = result.TotalPages,
+                        page = result.Page,
+                        items = result.Items.Select(m => new
+                    {
+                        id = m.PublishedFileId,
+                        title = m.Title,
+                        description = m.Description,
+                        subs = m.Subscriptions,
+                        updated = m.UpdatedAt,
+                        image = string.IsNullOrEmpty(m.PreviewUrl) ? "" : "/api/image?u=" + Uri.EscapeDataString(DecodePreview(m.PreviewUrl))
+                    })
+                    });
+                    return;
+                }
+                case "/api/updates":
+                {
+                    var state = await EnsureInstalledAsync();
+                    var res = new Dictionary<string, bool>();
+                    var items = state.Values.Where(v => !string.IsNullOrEmpty(v.ContentVersion)).ToList();
+                    using var gate = new SemaphoreSlim(6);
+                    await Task.WhenAll(items.Select(async v =>
+                    {
+                        await gate.WaitAsync();
+                        try
+                        {
+                            var d = await Api.GetDescriptorAsync(v.PublishedFileId);
+                            if (!string.IsNullOrEmpty(d.ContentVersion) && d.ContentVersion != v.ContentVersion)
+                                lock (res) res[v.PublishedFileId] = true;
+                        }
+                        catch { }
+                        finally { gate.Release(); }
+                    }));
+                    await WriteJsonAsync(ctx, res);
+                    return;
+                }
+                case "/api/export":
+                {
+                    var state = await EnsureInstalledAsync();
+                    var list = state.Values.Select(v => new { id = v.PublishedFileId, title = v.Title, version = v.ContentVersion }).ToList();
+                    var json = System.Text.Json.JsonSerializer.Serialize(list, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+                    var bytes = Encoding.UTF8.GetBytes(json);
+                    ctx.Response.ContentType = "application/json; charset=utf-8";
+                    ctx.Response.AddHeader("Content-Disposition", "attachment; filename=\"sts2-mods.json\"");
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes);
+                    ctx.Response.Close();
+                    return;
+                }
+                case "/api/import":
+                {
+                    string body;
+                    using (var sr = new StreamReader(req.InputStream, Encoding.UTF8))
+                        body = await sr.ReadToEndAsync();
+                    var ids = new List<string>();
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        void Walk(JsonElement el)
+                        {
+                            if (el.ValueKind == JsonValueKind.Array) foreach (var x in el.EnumerateArray()) Walk(x);
+                            else if (el.ValueKind == JsonValueKind.Object)
+                            {
+                                if (el.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.String) ids.Add(i.GetString()!);
+                                else if (el.TryGetProperty("publishedFileId", out var i2)) ids.Add(i2.ToString());
+                            }
+                            else if (el.ValueKind == JsonValueKind.String) ids.Add(el.GetString()!);
+                        }
+                        Walk(doc.RootElement);
+                    }
+                    catch
+                    {
+                        foreach (var line in body.Split('\n', '\r', ',', ' ', '\t'))
+                        {
+                            var t = line.Trim().Trim('"');
+                            if (t.Length > 0) ids.Add(t);
+                        }
+                    }
+                    ids = ids.Where(x => x.Length > 0).Distinct().ToList();
+                    var st = await EnsureInstalledAsync();
+                    var todo = ids.Where(x => !st.ContainsKey(x)).ToList();
+                    foreach (var id in todo) StartInstallTask(id, 8);
+                    Log($"导入列表：{ids.Count} 个，需下载 {todo.Count} 个");
+                    await WriteJsonAsync(ctx, new { ok = true, count = todo.Count, skipped = ids.Count - todo.Count });
+                    return;
+                }
+                case "/api/installed":
+                {
+                    var inst = await GetInstalledAsync();
+                    await WriteJsonAsync(ctx, inst.Select(x => new { id = x.Id, title = x.Title, folder = x.Folder, version = x.Version, manual = x.Manual }));
+                    return;
+                }
+                case "/api/install":
+                {
+                    var id = req.QueryString["id"] ?? "";
+                    var c = int.TryParse(req.QueryString["c"], out var cc) ? Math.Clamp(cc, 1, 32) : 8;
+                    var taskId = StartInstallTask(id, c);
+                    await WriteJsonAsync(ctx, new { ok = true, taskId });
+                    return;
+                }
+                case "/api/install-deps":
+                {
+                    var tid = req.QueryString["task"] ?? "";
+                    var t = Tasks.Values.FirstOrDefault(x => x.Id == tid) ?? LoadHistory().FirstOrDefault(x => x.Id == tid);
+                    var started = new List<string>();
+                    var notFound = new List<string>();
+                    if (t != null && t.Deps.Count > 0)
+                    {
+                        foreach (var dep in t.Deps)
+                        {
+                            try
+                            {
+                                var page = await Api.GetModsAsync(1, 5, dep);
+                                var hit = page.Items.FirstOrDefault(m => Normalize(m.Title) == Normalize(dep)) ?? page.Items.FirstOrDefault();
+                                if (hit == null) { notFound.Add(dep); continue; }
+                                StartInstallTask(hit.PublishedFileId, 8);
+                                started.Add(hit.Title);
+                            }
+                            catch (Exception ex) { Log($"前置 {dep} 查找失败：{ex.Message}"); notFound.Add(dep); }
+                        }
+                        t.Status = "done";
+                        t.Deps = new();
+                        t.Message = started.Count > 0 ? "已加入前置下载：" + string.Join("、", started) : "没找到对应前置：" + string.Join("、", notFound);
+                        SaveHistory();
+                    }
+                    await WriteJsonAsync(ctx, new { ok = true, started, notFound });
+                    return;
+                }
+                case "/api/tasks":
+                {
+                    var history = LoadHistory();
+                    var active = Tasks.Values.Where(t => t.Status != "done" && t.Status != "failed").ToList();
+                    var merged = active.Concat(history).GroupBy(t => t.Id).Select(g => g.First()).ToList();
+                    await WriteJsonAsync(ctx, merged.Select(t => new
+                    {
+                        id = t.Id,
+                        title = t.Title,
+                        status = t.Status,
+                        done = t.Done,
+                        total = t.Total,
+                        message = t.Message,
+                        time = t.Time,
+                        deps = t.Deps
+                    }));
+                    return;
+                }
+                case "/api/update":
+                {
+                    var lines = await UpdateAllAsync();
+                    await WriteJsonAsync(ctx, new { ok = true, lines });
+                    return;
+                }
+                case "/api/image":
+                {
+                    var u = req.QueryString["u"] ?? "";
+                    if (!u.StartsWith("https://images.steamusercontent.com/"))
+                    {
+                        ctx.Response.StatusCode = 404;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    using var resp = await Http.GetAsync(u);
+                    var bytes = await resp.Content.ReadAsByteArrayAsync();
+                    ctx.Response.ContentType = resp.Content.Headers.ContentType?.ToString() ?? "image/png";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes);
+                    ctx.Response.Close();
+                    return;
+                }
+                default:
+                    ctx.Response.StatusCode = 404;
+                    ctx.Response.Close();
+                    return;
+            }
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                await WriteJsonAsync(ctx, new { ok = false, message = ex.Message });
+            }
+            catch { }
+        }
+    }
+
+    private static async Task WriteHtmlAsync(HttpListenerContext ctx, string html)
+    {
+        var bytes = Encoding.UTF8.GetBytes(html);
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        ctx.Response.ContentLength64 = bytes.Length;
+        await ctx.Response.OutputStream.WriteAsync(bytes);
+        ctx.Response.Close();
+    }
+
+    private static async Task WriteJsonAsync(HttpListenerContext ctx, object data)
+    {
+        var json = JsonSerializer.Serialize(data, new JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+        var bytes = Encoding.UTF8.GetBytes(json);
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        ctx.Response.ContentLength64 = bytes.Length;
+        await ctx.Response.OutputStream.WriteAsync(bytes);
+        ctx.Response.Close();
+    }
+
+    private static async Task<List<ModItem>> GetAllModsAsync()
+    {
+        if (_mods != null) return _mods;
+        try
+        {
+            if (File.Exists(_cacheFile) && (DateTime.Now - File.GetLastWriteTime(_cacheFile)).TotalHours < 12)
+            {
+                var cached = JsonSerializer.Deserialize<List<ModItem>>(File.ReadAllText(_cacheFile));
+                if (cached is { Count: > 0 })
+                {
+                    _mods = cached;
+                    return cached;
+                }
+            }
+        }
+        catch { }
+
+        var all = await Api.GetAllModsAsync();
+        try { File.WriteAllText(_cacheFile, JsonSerializer.Serialize(all)); } catch { }
+        _mods = all;
+        return all;
+    }
+
+    private static Dictionary<string, InstalledMod> LoadState()
+    {
+        try
+        {
+            if (File.Exists(_stateFile))
+                return JsonSerializer.Deserialize<Dictionary<string, InstalledMod>>(File.ReadAllText(_stateFile)) ?? new();
+        }
+        catch { }
+        return new();
+    }
+
+    private static void SaveState(Dictionary<string, InstalledMod> s)
+        => File.WriteAllText(_stateFile, JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
+
+    private static string Normalize(string v) => new string(v.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+
+    private static (string Id, string Name, List<string> Deps) ReadManifest(string folder)
+    {
+        try
+        {
+            foreach (var json in Directory.GetFiles(folder, "*.json"))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(json));
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("id", out var idEl)) continue;
+                    var id = idEl.GetString() ?? "";
+                    var name = root.TryGetProperty("name", out var n) ? n.GetString() ?? id : id;
+                    var deps = new List<string>();
+                    if (root.TryGetProperty("dependencies", out var d) && d.ValueKind == JsonValueKind.Array)
+                        foreach (var item in d.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.String) deps.Add(item.GetString() ?? "");
+                            else if (item.ValueKind == JsonValueKind.Object)
+                            {
+                                var dep = item.TryGetProperty("id", out var x) ? x.GetString()
+                                    : item.TryGetProperty("modId", out var y) ? y.GetString() : null;
+                                if (!string.IsNullOrWhiteSpace(dep)) deps.Add(dep!);
+                            }
+                        }
+                    if (id.Length > 0) return (id, name, deps.Where(x => x.Length > 0).ToList());
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return ("", "", new List<string>());
+    }
+
+    private static async Task<Dictionary<string, InstalledMod>> EnsureInstalledAsync()
+    {
+        await GetInstalledAsync();
+        return LoadState();
+    }
+
+    private static async Task<List<WebInstalled>> GetInstalledAsync()
+    {
+        var state = LoadState();
+        var known = state.Values.Select(v => v.Folder).Where(f => f.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dirs = Directory.GetDirectories(_modsDir).Select(Path.GetFileName).Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('.')).Select(n => n!).ToList();
+        var unknown = dirs.Where(d => !known.Contains(d)).ToList();
+
+        if (unknown.Count > 0)
+        {
+            foreach (var dir in unknown)
+            {
+                List<ModItem> all;
+                try { all = (await Api.GetModsAsync(1, 20, dir)).Items; } catch { all = new(); }
+                var keys = new List<string> { dir };
+                try
+                {
+                    keys.AddRange(Directory.GetFiles(Path.Combine(_modsDir, dir)).Where(f => f.EndsWith(".dll") || f.EndsWith(".json"))
+                        .Select(Path.GetFileNameWithoutExtension).Select(x => x!).Where(x => x.Length >= 3));
+                }
+                catch { }
+                var nkeys = keys.Select(Normalize).Distinct().ToList();
+                var hit = all.FirstOrDefault(m => nkeys.Contains(Normalize(m.Title)))
+                          ?? all.FirstOrDefault(m => Normalize(m.Title).Length >= 4 && nkeys.Any(k => k.Contains(Normalize(m.Title))));
+                if (hit == null) continue;
+                state[hit.PublishedFileId] = new InstalledMod
+                {
+                    PublishedFileId = hit.PublishedFileId,
+                    Title = hit.Title,
+                    ContentVersion = "",
+                    Folder = dir,
+                    UpdatedAt = hit.UpdatedAt
+                };
+            }
+            SaveState(state);
+        }
+
+        return state.Values.Select(v => new WebInstalled
+        {
+            Id = v.PublishedFileId,
+            Title = v.Title,
+            Folder = v.Folder,
+            Version = v.ContentVersion,
+            Manual = string.IsNullOrEmpty(v.ContentVersion)
+        }).ToList();
+    }
+
+
+    private static string _historyFile = "";
+
+    private static void SaveHistory()
+    {
+        try
+        {
+            var items = Tasks.Values.OrderByDescending(t => t.Time).Take(50).ToList();
+            File.WriteAllText(_historyFile, JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    private static List<TaskInfo> LoadHistory()
+    {
+        try
+        {
+            var path = Path.Combine(_modsDir, ".sts2-history.json");
+            if (File.Exists(path))
+                return JsonSerializer.Deserialize<List<TaskInfo>>(File.ReadAllText(path)) ?? new();
+        }
+        catch { }
+        return new();
+    }
+
+    private static string StartInstallTask(string id, int concurrency = 8)
+    {
+        var task = new TaskInfo { Id = Guid.NewGuid().ToString("N")[..8], Title = id, Status = "queued", Time = DateTime.Now.ToString("MM-dd HH:mm") };
+        Tasks[task.Id] = task;
+        lock (TaskLock) { TaskOrder.Insert(0, task.Id); }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                task.Status = "downloading";
+                task.Message = "获取下载信息…";
+                Log($"开始安装 {id}");
+                var d = await Api.GetDescriptorAsync(id);
+                task.Title = string.IsNullOrWhiteSpace(d.Title) ? id : d.Title;
+                Log($"{task.Title}: 描述符获取成功，manifest={d.ManifestId} 大小={d.FileSizeBytes} 节点={d.Endpoints.Count}");
+                task.Total = (d.FileSizeBytes ?? 0) > 0 ? d.FileSizeBytes!.Value : 1;
+
+                var safe = string.Join("_", task.Title.Split(Path.GetInvalidFileNameChars())).Trim();
+                var target = Path.Combine(_modsDir, safe);
+                if (Directory.Exists(target)) Directory.Delete(target, true);
+
+                if (!string.IsNullOrEmpty(d.DirectUrl))
+                {
+                    var bytes = await Http.GetByteArrayAsync(d.DirectUrl);
+                    Directory.CreateDirectory(target);
+                    await File.WriteAllBytesAsync(Path.Combine(target, d.FileName), bytes);
+                    task.Done = task.Total;
+                }
+                else if ((d.FileSizeBytes ?? 0) > 0)
+                {
+                    task.Message = "下载中";
+                    await new SteamPipe().DownloadContentAsync(d, target, msg => Log(msg), (done, total) =>
+                    {
+                        task.Done = total > 0 ? done * task.Total / total : done;
+                    }, concurrency);
+                }
+                else
+                {
+                    await new SteamPipe().DownloadContentAsync(d, target, null, (done, total) => { task.Done = done; task.Total = total; });
+                }
+
+                var state = LoadState();
+                state[id] = new InstalledMod
+                {
+                    PublishedFileId = id,
+                    Title = task.Title,
+                    ContentVersion = d.ContentVersion,
+                    Folder = safe
+                };
+                SaveState(state);
+
+                var (_, _, deps) = ReadManifest(target);
+                var missing = new List<string>();
+                if (deps.Count > 0)
+                {
+                    var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var dir in Directory.GetDirectories(_modsDir))
+                    {
+                        var mid = ReadManifest(dir).Id;
+                        if (mid.Length > 0) ids.Add(mid);
+                    }
+                    missing = deps.Where(x => !ids.Contains(x)).ToList();
+                }
+
+                if (missing.Count > 0)
+                {
+                    task.Status = "needs_deps";
+                    task.Deps = missing;
+                    task.Message = "缺少前置：" + string.Join("、", missing);
+                    Log($"{task.Title}: 缺少前置 {string.Join(",", missing)}");
+                }
+                else
+                {
+                    task.Status = "done";
+                    task.Message = "已安装到 mods/" + safe;
+                    Log($"{task.Title}: 安装完成");
+                }
+                SaveHistory();
+            }
+            catch (Exception ex)
+            {
+                task.Status = "failed";
+                task.Message = ex.Message;
+                Log($"{task.Title}: 安装失败 {ex}");
+                SaveHistory();
+            }
+        });
+
+        return task.Id;
+    }
+
+    private static async Task<List<string>> UpdateAllAsync()
+    {
+        var lines = new List<string>();
+        await GetInstalledAsync();
+        var state = LoadState();
+        foreach (var mod in state.Values.ToList())
+        {
+            try
+            {
+                var d = await Api.GetDescriptorAsync(mod.PublishedFileId);
+                if (!string.IsNullOrEmpty(mod.ContentVersion) && d.ContentVersion == mod.ContentVersion)
+                {
+                    lines.Add($"{mod.Title} 已是最新");
+                    continue;
+                }
+
+                var folder = Path.Combine(_modsDir, string.IsNullOrEmpty(mod.Folder) ? mod.Title : mod.Folder);
+                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                await new SteamPipe().DownloadContentAsync(d, folder);
+                mod.ContentVersion = d.ContentVersion;
+                SaveState(state);
+                lines.Add($"{mod.Title} 已更新");
+            }
+            catch (Exception ex)
+            {
+                lines.Add($"{mod.Title} 更新失败：{ex.Message}");
+            }
+        }
+        return lines;
+    }
+
+    private const string PageHtml = """
+<!doctype html><html lang="zh-CN"><head>
+ <link rel="icon" type="image/png" href="/icon.png"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>杀戮尖塔 2 MOD 管理器</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#0d1117;color:#e6edf3}
+header{position:sticky;top:0;background:#0d1117ee;backdrop-filter:blur(8px);border-bottom:1px solid #21262d;padding:12px 20px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:5}
+h1{font-size:16px;margin:0 12px 0 0}
+input,button{font:inherit;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#e6edf3;padding:8px 12px}
+input{width:320px}
+button{cursor:pointer;background:#1f6feb;border-color:#1f6feb}
+button.ghost{background:transparent;border-color:#30363d}
+button:disabled{opacity:.5;cursor:default}
+main{padding:18px 20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.card{background:#161b22;border:1px solid #21262d;border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.card img{width:100%;height:140px;object-fit:cover;background:#21262d}
+.card .body{padding:10px 12px;display:flex;flex-direction:column;gap:6px;flex:1}
+.card .t{font-weight:600;font-size:14px}
+.card .d{color:#8b949e;font-size:12px;max-height:60px;overflow:hidden}
+.card .row{display:flex;justify-content:space-between;align-items:center;margin-top:auto}
+.card .s{color:#8b949e;font-size:12px}
+.card .missing{color:#f0883e;font-size:12px}
+.inst{display:flex;justify-content:space-between;padding:8px 12px;border:1px solid #21262d;border-radius:8px;margin-bottom:8px;background:#161b22}
+#status{color:#8b949e;font-size:12px}
+.mask{position:fixed;inset:0;background:rgba(1,4,9,.55);opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
+.mask.open{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:380px;max-width:92vw;background:#0f141b;border-left:1px solid #21262d;transform:translateX(100%);transition:transform .22s ease;z-index:21;display:flex;flex-direction:column;box-shadow:-12px 0 32px rgba(0,0,0,.45)}
+.drawer.open{transform:none}
+.drawer-h{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #21262d;font-weight:600}
+.drawer .list{overflow-y:auto;padding:10px 12px;flex:1}
+.drawer .item{background:#161b22;border:1px solid #21262d;border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.drawer .item .n{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.drawer .item .m{color:#8b949e;font-size:12px;margin-top:4px}
+.bar{height:6px;background:#21262d;border-radius:4px;margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%}
+</style></head><body>
+<header>
+ <img src="/icon.png" alt="" style="width:28px;height:28px;image-rendering:pixelated"><h1>杀戮尖塔 2 MOD 管理器</h1>
+ <input id="q" placeholder="搜索 MOD 标题或简介">
+ <button class="ghost" onclick="loadPage(1)">刷新</button>
+ <button class="ghost" onclick="go(page-1)">上一页</button>
+ <button class="ghost" onclick="go(page+1)">下一页</button>
+ <button class="ghost" onclick="showInstalled()">已安装</button>
+ <button class="ghost" onclick="location.href='/api/export'">导出列表</button>
+ <button class="ghost" onclick="document.getElementById('impf').click()">导入列表</button>
+ <input id="impf" type="file" accept=".json,.txt" style="display:none" onchange="importList(this)">
+ <button onclick="updateAll()">检查并更新全部</button>
+ <button class="ghost" id="toggleTasks" onclick="toggleTasks()">下载列表 (0)</button>
+ <span id="status"></span>
+</header>
+<div id="mask" class="mask" onclick="toggleTasks(false)"></div>
+<aside id="drawer" class="drawer">
+ <div class="drawer-h"><span>下载列表</span><span style="font-size:12px;color:#8b949e;font-weight:400">并发 <select id="conc" onchange="localStorage.sts2conc=this.value" style="background:#161b22;color:#c9d1d9;border:1px solid #21262d;border-radius:6px"></select></span><button class="ghost" onclick="toggleTasks(false)">×</button></div>
+ <div id="tasks"></div>
+</aside>
+<main>
+
+ <div id="installed" style="display:none"></div>
+ <div class="grid" id="list"></div>
+</main>
+<script>
+let installed=new Set(),updates=new Set(),page=1,totalPages=1,query='',loading=false,reqSeq=0,lastItems=[];
+document.body.insertAdjacentHTML('beforeend','<footer style="padding:12px 20px;color:#8b949e;font-size:12px;border-top:1px solid #21262d;margin-top:20px">作者：南拾忆 · <a href="https://github.com/NanShiyi-1125/sts2-mod-tool" target="_blank" style="color:#58a6ff">GitHub</a></footer>');
+const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function fmt(n){const u=['B','KB','MB','GB'];let i=0;while(n>=1024&&i<3){n/=1024;i++}return n.toFixed(i?1:0)+u[i]}
+function toggleTasks(open){
+ const d=document.getElementById('drawer'),m=document.getElementById('mask');
+ const show=open===undefined? !d.classList.contains('open') : open;
+ d.classList.toggle('open',show);m.classList.toggle('open',show);
+ if(show)pollTasks();
+}
+async function pollTasks(){
+ try{
+  const r=await fetch('/api/tasks');const ts=await r.json();
+  const badge=document.getElementById('toggleTasks');
+  if(badge)badge.textContent='下载列表 ('+ts.length+')';
+  ts.filter(t=>t.status==='needs_deps'&&!prompted.has(t.id)).forEach(t=>{
+    prompted.add(t.id);
+    if(confirm('《'+t.title+'》缺少前置：'+(t.deps||[]).join('、')+'\n是否一键安装？'))installDeps(t.id);
+  });
+  const box=document.getElementById('tasks');
+  if(!ts.length){box.innerHTML='<div style="color:#8b949e;font-size:12px">暂无下载记录</div>';return}
+  box.className='list';
+  box.innerHTML=ts.map(t=>{
+    const pct=t.total>0?Math.min(100,Math.round(t.done*100/t.total)):(t.status==='done'?100:0);
+    const color=t.status==='failed'?'#f85149':(t.status==='done'?'#3fb950':'#1f6feb');
+    const state=t.status==='downloading'?fmt(t.done)+' / '+fmt(t.total)+' · '+pct+'%':(t.status==='done'?'完成':t.status==='failed'?'失败':'排队中');
+    return `<div class="item"><div class="n" title="${esc(t.title)}">${esc(t.title)}</div>
+      <div class="bar"><i style="width:${pct}%;background:${color}"></i></div>
+      <div class="m">${t.Time||''} · ${state}</div>
+      ${t.status==='failed'&&t.message?`<div class="m" style="color:#f85149">${esc(t.message)}</div>`:''}
+      ${t.status==='done'&&t.message?`<div class="m">${esc(t.message)}</div>`:''}
+      ${t.status==='needs_deps'?`<button class="ghost" style="margin-top:8px" onclick="installDeps('${t.id}')">一键安装前置 (${(t.deps||[]).length})</button>`:''}
+    </div>`;
+  }).join('');
+ }catch(e){}
+}
+(function(){const sel=document.getElementById('conc');for(let i=1;i<=16;i++){const o=document.createElement('option');o.value=i;o.textContent=i;if(i==(localStorage.sts2conc||8))o.selected=true;sel.appendChild(o)}})();
+const prompted=new Set();
+async function importList(inp){
+ const f=inp.files[0];if(!f)return;
+ const text=await f.text();
+ const r=await fetch('/api/import',{method:'POST',body:text});
+ const d=await r.json();
+ inp.value='';
+ document.getElementById('status').textContent='导入 '+d.count+' 个待下载'+(d.skipped?'，跳过已装 '+d.skipped+' 个':'');
+ toggleTasks(true);
+}
+async function installDeps(id){
+ const r=await fetch('/api/install-deps?task='+id,{method:'POST'});
+ pollTasks();setTimeout(loadInstalled,800);
+}
+setInterval(pollTasks,1000);
+function card(m){
+ return `<div class="card">
+  ${m.image?`<img loading="lazy" src="${m.image}">`:'<div style="height:140px;background:#21262d"></div>'}
+  <div class="body"><div class="t">${esc(m.title)}</div><div class="d">${esc((m.description||'').slice(0,90))}</div>
+  <div class="row"><span class="s">${m.subs} 订阅</span>
+  ${updates.has(m.id)?`<button onclick="install('${m.id}',this)">更新</button>`:(installed.has(m.id)?'<button class="ghost" disabled>已安装</button>':`<button onclick="install('${m.id}',this)">安装</button>`)}</div></div></div>`;
+}
+async function loadPage(p){
+ const seq=++reqSeq;loading=true;
+ document.getElementById('status').textContent='加载中…';
+ const r=await fetch('/api/mods?page='+p+'&query='+encodeURIComponent(query));
+ const d=await r.json();
+ if(seq!==reqSeq)return;
+ page=d.page||p;totalPages=d.totalPages||1;
+ await refreshInstalled();
+ document.getElementById('status').textContent='共 '+d.total+' 个 · 第 '+page+'/'+totalPages+' 页';
+ lastItems=d.items;
+ document.getElementById('list').innerHTML=d.items.map(card).join('')||'<div style="color:#8b949e">没有匹配的 MOD</div>';
+ loading=false;
+}
+function go(p){if(p<1||p>totalPages)return;loadPage(p);window.scrollTo(0,0)}
+async function install(id,btn){
+ if(btn){btn.disabled=true;btn.textContent='已加入'}
+ const c=document.getElementById('conc').value||8;
+ await fetch('/api/install?id='+encodeURIComponent(id)+'&c='+c,{method:'POST'});
+ pollTasks();setTimeout(loadInstalled,800);
+ if(btn){setTimeout(()=>{btn.disabled=false;btn.textContent='安装'},1500)}
+}
+async function refreshInstalled(){
+ try{const r=await fetch('/api/installed');const arr=await r.json();
+ installed=new Set(arr.map(x=>x.id).filter(Boolean));
+ try{const u=await fetch('/api/updates');updates=new Set(Object.keys(await u.json()));}catch(e){}
+ if(lastItems.length)document.getElementById('list').innerHTML=lastItems.map(card).join('');
+ }catch(e){}
+}
+async function loadInstalled(){
+ const r=await fetch('/api/installed');const arr=await r.json();
+ installed=new Set(arr.map(x=>x.id).filter(Boolean));
+ try{const u=await fetch('/api/updates');updates=new Set(Object.keys(await u.json()));}catch(e){}
+ if(lastItems.length)document.getElementById('list').innerHTML=lastItems.map(card).join('');
+ document.getElementById('installed').innerHTML=arr.map(x=>`<div class="inst"><div><b>${esc(x.title)}</b> <span style="color:#8b949e">${esc(x.folder)}</span>${x.manual?' <span class="missing">手动安装</span>':''}</div><div style="color:#8b949e">${esc(x.version||'')}</div></div>`).join('')||'<div style="color:#8b949e">没有已安装的 MOD</div>';
+}
+async function showInstalled(){
+ const d=document.getElementById('installed');d.style.display=d.style.display==='none'?'block':'none';if(d.style.display==='block')await loadInstalled();
+}
+async function updateAll(){
+ const s=document.getElementById('status');s.textContent='检查更新中…';
+ const r=await fetch('/api/update',{method:'POST'});const j=await r.json();
+ s.textContent='';alert(j.lines.join('\n'));
+ await loadInstalled();
+}
+let timer=null;
+document.getElementById('q').addEventListener('input',e=>{
+ query=e.target.value.trim();
+ clearTimeout(timer);timer=setTimeout(()=>loadPage(1),300);
+});
+loadPage(1);loadInstalled();
+</script></body></html>
+""";
+}
