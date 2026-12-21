@@ -25,6 +25,7 @@ public class TaskInfo
     public string Message { get; set; } = "";
     public string Time { get; set; } = "";
     public List<string> Deps { get; set; } = new();
+    public string DepId { get; set; } = "";
 }
 
 public static class WebUi
@@ -415,7 +416,7 @@ public static class WebUi
                                 var page = await Api.GetModsAsync(1, 5, dep);
                                 var hit = page.Items.FirstOrDefault(m => Normalize(m.Title) == Normalize(dep)) ?? page.Items.FirstOrDefault();
                                 if (hit == null) { notFound.Add(dep); continue; }
-                                StartInstallTask(hit.PublishedFileId, 8);
+                                StartInstallTask(hit.PublishedFileId, 8, dep);
                                 started.Add(hit.Title);
                             }
                             catch (Exception ex) { Log($"前置 {dep} 查找失败：{ex.Message}"); notFound.Add(dep); }
@@ -699,15 +700,27 @@ public static class WebUi
 
     private static List<string> FindMissingDeps(List<string> deps)
     {
-        var missing = new List<string>();
-        if (deps.Count == 0) return missing;
+        if (deps.Count == 0) return new List<string>();
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dir in Directory.GetDirectories(_modsDir))
         {
             var mid = ReadManifest(dir).Id;
             if (mid.Length > 0) ids.Add(mid);
         }
-        return deps.Where(x => !ids.Contains(x)).ToList();
+        // 正在下载/排队的任务也算已满足（避免别的 mod 先下完时重复提示）
+        var active = Tasks.Values.Where(t => t.Status == "queued" || t.Status == "downloading").ToList();
+        var activeExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var activeNorm = new HashSet<string>();
+        foreach (var t in active)
+        {
+            if (t.DepId.Length > 0) activeExact.Add(t.DepId);
+            if (t.Title.Length > 0)
+            {
+                activeExact.Add(t.Title);
+                activeNorm.Add(Normalize(t.Title));
+            }
+        }
+        return deps.Where(x => !ids.Contains(x) && !activeExact.Contains(x) && !activeNorm.Contains(Normalize(x))).ToList();
     }
 
     private static string _historyFile = "";
@@ -734,9 +747,9 @@ public static class WebUi
         return new();
     }
 
-    private static string StartInstallTask(string id, int concurrency = 8)
+    private static string StartInstallTask(string id, int concurrency = 8, string depId = "")
     {
-        var task = new TaskInfo { Id = Guid.NewGuid().ToString("N")[..8], Title = id, Status = "queued", Time = DateTime.Now.ToString("MM-dd HH:mm") };
+        var task = new TaskInfo { Id = Guid.NewGuid().ToString("N")[..8], Title = id, Status = "queued", Time = DateTime.Now.ToString("MM-dd HH:mm"), DepId = depId };
         Tasks[task.Id] = task;
         lock (TaskLock) { TaskOrder.Insert(0, task.Id); }
 
@@ -888,17 +901,18 @@ main{padding:18px 20px}
 .drawer .item .m{color:#8b949e;font-size:12px;margin-top:4px}
 .bar{height:6px;background:#21262d;border-radius:4px;margin-top:6px;overflow:hidden}
 .bar i{display:block;height:100%}
+.pager{display:flex;justify-content:center;align-items:center;gap:14px;margin:6px 0 24px}
+.pager button:disabled{opacity:.4;cursor:default}
+#pageInfo{color:#8b949e;font-size:13px}
 </style></head><body>
 <header>
  <img src="/icon.png" alt="" style="width:28px;height:28px;image-rendering:pixelated"><h1>杀戮尖塔 2 MOD 管理器</h1>
  <input id="q" placeholder="搜索 MOD 标题或简介">
  <button class="ghost" onclick="loadPage(1)">刷新</button>
- <button class="ghost" onclick="go(page-1)">上一页</button>
- <button class="ghost" onclick="go(page+1)">下一页</button>
  <button class="ghost" onclick="showInstalled()">已安装</button>
  <button class="ghost" onclick="doExport()">导出列表</button>
  <button class="ghost" onclick="document.getElementById('impf').click()">导入列表</button>
- <button class="ghost" onclick="document.getElementById('zipf').click()">导入压缩包</button>
+ <button class="ghost" onclick="document.getElementById('zipf').click()">导入本地 MOD</button>
  <input id="zipf" type="file" accept=".zip,.7z,.rar" style="display:none" onchange="importArchive(this)">
  <input id="impf" type="file" accept=".json,.txt,.zip" style="display:none" onchange="importList(this)">
  <button onclick="updateAll()">检查并更新全部</button>
@@ -914,6 +928,11 @@ main{padding:18px 20px}
 
  <div id="installed" style="display:none"></div>
  <div class="grid" id="list"></div>
+ <div class="pager">
+  <button class="ghost" id="prevBtn" onclick="go(page-1)">上一页</button>
+  <span id="pageInfo"></span>
+  <button class="ghost" id="nextBtn" onclick="go(page+1)">下一页</button>
+ </div>
 </main>
 <script>
 let installed=new Set(),updates=new Set(),page=1,totalPages=1,query='',loading=false,reqSeq=0,lastItems=[];
@@ -992,7 +1011,7 @@ async function installDeps(id){
  const r=await fetch('/api/install-deps?task='+id,{method:'POST'});
  pollTasks();setTimeout(loadInstalled,800);
 }
-setInterval(pollTasks,1000);
+fetch('/api/tasks').then(r=>r.json()).then(ts=>{ts.forEach(t=>{if(t.status==='needs_deps')prompted.add(t.id)})}).catch(()=>{}).finally(()=>{setInterval(pollTasks,1000)});
 function card(m){
  return `<div class="card">
   ${m.image?`<img loading="lazy" src="${m.image}">`:'<div style="height:140px;background:#21262d"></div>'}
@@ -1008,7 +1027,10 @@ async function loadPage(p){
  if(seq!==reqSeq)return;
  page=d.page||p;totalPages=d.totalPages||1;
  await refreshInstalled();
- document.getElementById('status').textContent='共 '+d.total+' 个 · 第 '+page+'/'+totalPages+' 页';
+ document.getElementById('status').textContent='共 '+d.total+' 个';
+ document.getElementById('pageInfo').textContent='第 '+page+' / '+totalPages+' 页';
+ document.getElementById('prevBtn').disabled=page<=1;
+ document.getElementById('nextBtn').disabled=page>=totalPages;
  lastItems=d.items;
  document.getElementById('list').innerHTML=d.items.map(card).join('')||'<div style="color:#8b949e">没有匹配的 MOD</div>';
  loading=false;

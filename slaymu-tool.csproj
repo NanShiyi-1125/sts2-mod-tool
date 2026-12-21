@@ -9,7 +9,7 @@
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <Product>STS2 Mod Tool</Product>
     <AssemblyTitle>杀戮尖塔2 MOD 管理器</AssemblyTitle>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="SharpCompress" Version="0.40.0" />

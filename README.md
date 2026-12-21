@@ -69,7 +69,7 @@ Slay the Spire 2/
   - json / zip：按清单下载在线 mod，zip 里的本地 mod 直接解压进 mods
   - txt：每行一个创意工坊 id
   - 已安装的会自动跳过
-- **导入压缩包**：单独导入 zip / 7z / rar 格式的 mod 包，自动按 mod 名字建文件夹，同样会检查前置
+- **导入本地 MOD**：单独导入 zip / 7z / rar 格式的 mod 包，自动按 mod 名字建文件夹，同样会检查前置
 
 ### 8. 日志
 
