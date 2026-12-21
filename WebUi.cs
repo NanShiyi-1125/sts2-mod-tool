@@ -32,6 +32,63 @@ public static class WebUi
 {
     private static readonly ConcurrentDictionary<string, TaskInfo> Tasks = new();
     private static readonly List<string> TaskOrder = new();
+
+    private static readonly HttpClient UpdateHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    private static string CurrentVersion()
+    {
+        var v = typeof(WebUi).Assembly.GetName().Version;
+        return v == null ? "0.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+    }
+
+    private static int[] ParseVer(string s)
+    {
+        var t = s.Trim().TrimStart('v', 'V');
+        var parts = t.Split('.', '-');
+        var nums = new int[3];
+        for (int i = 0; i < 3 && i < parts.Length; i++) int.TryParse(parts[i], out nums[i]);
+        return nums;
+    }
+
+    private static async Task<(string Latest, string Url, string? ExeUrl)> GetLatestReleaseAsync()
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/NanShiyi-1125/sts2-mod-tool/releases/latest");
+        req.Headers.UserAgent.ParseAdd("sts2-mod-tool");
+        using var resp = await UpdateHttp.SendAsync(req);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
+        var url = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? "" : "";
+        string? exeUrl = null;
+        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in assets.EnumerateArray())
+            {
+                var name = a.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    exeUrl = a.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
+                    break;
+                }
+            }
+        }
+        return (tag, url, exeUrl);
+    }
+
+    private static bool IsNewer(string current, string latest)
+    {
+        var a = ParseVer(current);
+        var b = ParseVer(latest);
+        for (int i = 0; i < 3; i++)
+        {
+            if (b[i] > a[i]) return true;
+            if (b[i] < a[i]) return false;
+        }
+        return false;
+    }
+
     private static string _logFile = "";
 
     private static void Log(string msg)
@@ -360,6 +417,74 @@ public static class WebUi
                     }
                     finally { try { File.Delete(tmp); } catch { } }
                     return;
+                }
+                case "/api/version-check":
+                {
+                    var cur = CurrentVersion();
+                    try
+                    {
+                        var rel = await GetLatestReleaseAsync();
+                        var latest = rel.Latest.TrimStart('v', 'V');
+                        await WriteJsonAsync(ctx, new { current = cur, latest = latest.Length > 0 ? latest : "", hasUpdate = latest.Length > 0 && IsNewer(cur, latest), url = rel.Url, exe = rel.ExeUrl });
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"检查程序更新失败：{ex.Message}");
+                        await WriteJsonAsync(ctx, new { current = cur, latest = "", hasUpdate = false, error = ex.Message });
+                    }
+                    return;
+                }
+                case "/api/self-update":
+                {
+                    try
+                    {
+                        var self = Environment.ProcessPath ?? "";
+                        if (!self.EndsWith("sts2-mod-tool.exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(self))
+                        {
+                            await WriteJsonAsync(ctx, new { ok = false, error = "当前不是以 exe 方式运行，无法自更新" });
+                            return;
+                        }
+                        var rel = await GetLatestReleaseAsync();
+                        if (string.IsNullOrEmpty(rel.ExeUrl)) { await WriteJsonAsync(ctx, new { ok = false, error = "最新版没有 exe 附件" }); return; }
+                        Log($"开始在线更新到 {rel.Latest}");
+                        using var dHttp = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+                        dHttp.DefaultRequestHeaders.UserAgent.ParseAdd("sts2-mod-tool");
+                        var bytes = await dHttp.GetByteArrayAsync(rel.ExeUrl);
+                        if (bytes.Length < 10_000_000 || bytes[0] != 'M' || bytes[1] != 'Z')
+                        {
+                            await WriteJsonAsync(ctx, new { ok = false, error = "下载的文件不完整" });
+                            return;
+                        }
+                        var newPath = self + ".new";
+                        await File.WriteAllBytesAsync(newPath, bytes);
+                        var oldPath = self + ".old";
+                        try { if (File.Exists(oldPath)) File.Delete(oldPath); } catch { }
+                        File.Move(self, oldPath);
+                        File.Move(newPath, self);
+                        Directory.CreateDirectory(_modsDir);
+                        Log($"已更新到 {rel.Latest}，准备重启");
+                        await WriteJsonAsync(ctx, new { ok = true, latest = rel.Latest });
+                        Task.Run(async () =>
+                        {
+                            await Task.Delay(700);
+                            try
+                            {
+                                var gameDir = Directory.GetParent(_modsDir)?.FullName ?? "";
+                                var psi = new System.Diagnostics.ProcessStartInfo(self) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(self) ?? "" };
+                                if (gameDir.Length > 0) psi.ArgumentList.Add(gameDir);
+                                System.Diagnostics.Process.Start(psi);
+                            }
+                            catch { }
+                            Environment.Exit(0);
+                        });
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"在线更新失败：{ex}");
+                        await WriteJsonAsync(ctx, new { ok = false, error = ex.Message });
+                        return;
+                    }
                 }
                 case "/api/uninstall":
                 {
@@ -1012,6 +1137,19 @@ async function installDeps(id){
  pollTasks();setTimeout(loadInstalled,800);
 }
 fetch('/api/tasks').then(r=>r.json()).then(ts=>{ts.forEach(t=>{if(t.status==='needs_deps')prompted.add(t.id)})}).catch(()=>{}).finally(()=>{setInterval(pollTasks,1000)});
+async function checkSelfUpdate(){
+ try{
+  const r=await fetch('/api/version-check');const d=await r.json();
+  if(!d.hasUpdate)return;
+  if(!confirm('发现新版本 v'+d.latest+'（当前 v'+d.current+'）\n是否在线更新？'))return;
+  const s=document.getElementById('status');s.textContent='正在下载新版本…';
+  const u=await fetch('/api/self-update',{method:'POST'});const ud=await u.json();
+  if(!ud.ok){alert('更新失败：'+(ud.error||''));s.textContent='';return}
+  s.textContent='更新完成，正在重启…';
+  setTimeout(()=>location.reload(),2500);
+ }catch(e){}
+}
+setTimeout(checkSelfUpdate,800);
 function card(m){
  return `<div class="card">
   ${m.image?`<img loading="lazy" src="${m.image}">`:'<div style="height:140px;background:#21262d"></div>'}

@@ -23,6 +23,12 @@ public static class Program
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        try
+        {
+            var self = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(self) && File.Exists(self + ".old")) File.Delete(self + ".old");
+        }
+        catch { }
         if (args.Length >= 2 && args[0] == "--parse")
         {
             var m = Manifest.Parse(File.ReadAllBytes(args[1]));
