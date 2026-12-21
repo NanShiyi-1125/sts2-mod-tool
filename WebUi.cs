@@ -329,7 +329,7 @@ public static class WebUi
                         Directory.CreateDirectory(tempDir);
                         ExtractArchive(tmp, tempDir);
                         StripCommonTop(tempDir);
-                        var (mid, mname, deps) = ReadManifest(tempDir);
+                        var (mid, mname, deps, _) = ReadManifest(tempDir);
                         var title = mname.Length > 0 ? mname : Path.GetFileNameWithoutExtension(name);
                         var safe = string.Join("_", title.Split(Path.GetInvalidFileNameChars())).Trim();
                         if (safe.Length == 0) safe = "imported";
@@ -547,7 +547,7 @@ public static class WebUi
 
     private static string Normalize(string v) => new string(v.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
 
-    private static (string Id, string Name, List<string> Deps) ReadManifest(string folder)
+    private static (string Id, string Name, List<string> Deps, string Version) ReadManifest(string folder)
     {
         try
         {
@@ -560,6 +560,7 @@ public static class WebUi
                     if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("id", out var idEl)) continue;
                     var id = idEl.GetString() ?? "";
                     var name = root.TryGetProperty("name", out var n) ? n.GetString() ?? id : id;
+                    var ver = root.TryGetProperty("version", out var v) ? v.ToString() : "";
                     var deps = new List<string>();
                     if (root.TryGetProperty("dependencies", out var d) && d.ValueKind == JsonValueKind.Array)
                         foreach (var item in d.EnumerateArray())
@@ -572,13 +573,13 @@ public static class WebUi
                                 if (!string.IsNullOrWhiteSpace(dep)) deps.Add(dep!);
                             }
                         }
-                    if (id.Length > 0) return (id, name, deps.Where(x => x.Length > 0).ToList());
+                    if (id.Length > 0) return (id, name, deps.Where(x => x.Length > 0).ToList(), ver);
                 }
                 catch { }
             }
         }
         catch { }
-        return ("", "", new List<string>());
+        return ("", "", new List<string>(), "");
     }
 
     private static async Task<Dictionary<string, InstalledMod>> EnsureInstalledAsync()
@@ -626,22 +627,39 @@ public static class WebUi
         var knownDirs = state.Values.Select(v => v.Folder).Where(f => f.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var localDirs = Directory.GetDirectories(_modsDir).Select(Path.GetFileName).Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('.') && !knownDirs.Contains(n!)).Select(n => n!).ToList();
 
-        var list = state.Values.Select(v => new WebInstalled
+        string ManifestVersion(string folder)
         {
-            Id = v.PublishedFileId,
-            Title = v.Title,
-            Folder = v.Folder,
-            Version = v.ContentVersion,
-            Manual = string.IsNullOrEmpty(v.ContentVersion)
+            if (string.IsNullOrEmpty(folder)) return "";
+            var dir = Path.Combine(_modsDir, folder);
+            return Directory.Exists(dir) ? ReadManifest(dir).Version : "";
+        }
+
+        var list = state.Values.Select(v =>
+        {
+            var mv = ManifestVersion(v.Folder);
+            var ver = mv.Length > 0 ? mv : v.ContentVersion;
+            if (string.IsNullOrEmpty(v.ContentVersion) && mv.Length > 0) ver = mv + "（手动安装）";
+            return new WebInstalled
+            {
+                Id = v.PublishedFileId,
+                Title = v.Title,
+                Folder = v.Folder,
+                Version = ver,
+                Manual = string.IsNullOrEmpty(v.ContentVersion)
+            };
         }).ToList();
-        list.AddRange(localDirs.Select(d => new WebInstalled
+        list.AddRange(localDirs.Select(d =>
         {
-            Id = "",
-            Title = d,
-            Folder = d,
-            Version = "本地安装",
-            Manual = true,
-            Local = true
+            var mv = ManifestVersion(d);
+            return new WebInstalled
+            {
+                Id = "",
+                Title = d,
+                Folder = d,
+                Version = mv.Length > 0 ? mv : "本地安装",
+                Manual = true,
+                Local = true
+            };
         }));
         return list;
     }
@@ -768,7 +786,7 @@ public static class WebUi
                 };
                 SaveState(state);
 
-                var (_, _, deps) = ReadManifest(target);
+                var (_, _, deps, _) = ReadManifest(target);
                 var missing = FindMissingDeps(deps);
 
                 if (missing.Count > 0)
