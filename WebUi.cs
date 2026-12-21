@@ -218,6 +218,49 @@ public static class WebUi
                     await WriteJsonAsync(ctx, new { ok = true, count = todo.Count, skipped = ids.Count - todo.Count });
                     return;
                 }
+                case "/api/import-archive":
+                {
+                    var name = req.QueryString["name"] ?? "mod.zip";
+                    var tmp = Path.Combine(Path.GetTempPath(), "sts2-" + Guid.NewGuid().ToString("N") + Path.GetExtension(name));
+                    using (var fs = File.Create(tmp))
+                        await req.InputStream.CopyToAsync(fs);
+                    try
+                    {
+                        var tempDir = Path.Combine(Path.GetTempPath(), "sts2-x-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(tempDir);
+                        ExtractArchive(tmp, tempDir);
+                        StripCommonTop(tempDir);
+                        var (mid, mname, deps) = ReadManifest(tempDir);
+                        var title = mname.Length > 0 ? mname : Path.GetFileNameWithoutExtension(name);
+                        var safe = string.Join("_", title.Split(Path.GetInvalidFileNameChars())).Trim();
+                        if (safe.Length == 0) safe = "imported";
+                        var dest = Path.Combine(_modsDir, safe);
+                        if (Directory.Exists(dest)) Directory.Delete(dest, true);
+                        Directory.Move(tempDir, dest);
+
+                        var missing = FindMissingDeps(deps);
+                        var task = new TaskInfo
+                        {
+                            Id = Guid.NewGuid().ToString("N")[..8],
+                            Title = title,
+                            Status = missing.Count > 0 ? "needs_deps" : "done",
+                            Message = missing.Count > 0 ? "缺少前置：" + string.Join("、", missing) : "已导入压缩包到 mods/" + safe,
+                            Deps = missing,
+                            Time = DateTime.Now.ToString("MM-dd HH:mm")
+                        };
+                        Tasks[task.Id] = task;
+                        SaveHistory();
+                        Log($"导入压缩包 {name} -> {title} ({safe})");
+                        await WriteJsonAsync(ctx, new { ok = true, title, folder = safe, missing });
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"导入压缩包失败：{ex}");
+                        await WriteJsonAsync(ctx, new { ok = false, error = ex.Message });
+                    }
+                    finally { try { File.Delete(tmp); } catch { } }
+                    return;
+                }
                 case "/api/installed":
                 {
                     var inst = await GetInstalledAsync();
@@ -466,6 +509,51 @@ public static class WebUi
     }
 
 
+
+    private static void ExtractArchive(string archivePath, string targetDir)
+    {
+        using var archive = SharpCompress.Archives.ArchiveFactory.Open(archivePath);
+        foreach (var entry in archive.Entries)
+        {
+            if (entry.IsDirectory) continue;
+            var key = (entry.Key ?? "").Replace('\\', '/').TrimStart('/');
+            if (key.Length == 0 || key.Contains("..")) continue;
+            var path = Path.Combine(targetDir, key.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var es = entry.OpenEntryStream();
+            using var fs = File.Create(path);
+            es.CopyTo(fs);
+        }
+    }
+
+    private static void StripCommonTop(string dir)
+    {
+        var files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
+        if (files.Length == 0) return;
+        if (Directory.GetFiles(dir).Length > 0) return; // 根目录已有文件，不剥
+        var first = Path.GetRelativePath(dir, files[0]).Split(Path.DirectorySeparatorChar)[0];
+        if (!files.All(f => Path.GetRelativePath(dir, f).Split(Path.DirectorySeparatorChar)[0] == first)) return;
+        var top = Path.Combine(dir, first);
+        foreach (var f in Directory.GetFiles(top))
+            File.Move(f, Path.Combine(dir, Path.GetFileName(f)));
+        foreach (var d in Directory.GetDirectories(top))
+            Directory.Move(d, Path.Combine(dir, Path.GetFileName(d)));
+        Directory.Delete(top, true);
+    }
+
+    private static List<string> FindMissingDeps(List<string> deps)
+    {
+        var missing = new List<string>();
+        if (deps.Count == 0) return missing;
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in Directory.GetDirectories(_modsDir))
+        {
+            var mid = ReadManifest(dir).Id;
+            if (mid.Length > 0) ids.Add(mid);
+        }
+        return deps.Where(x => !ids.Contains(x)).ToList();
+    }
+
     private static string _historyFile = "";
 
     private static void SaveHistory()
@@ -543,17 +631,7 @@ public static class WebUi
                 SaveState(state);
 
                 var (_, _, deps) = ReadManifest(target);
-                var missing = new List<string>();
-                if (deps.Count > 0)
-                {
-                    var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var dir in Directory.GetDirectories(_modsDir))
-                    {
-                        var mid = ReadManifest(dir).Id;
-                        if (mid.Length > 0) ids.Add(mid);
-                    }
-                    missing = deps.Where(x => !ids.Contains(x)).ToList();
-                }
+                var missing = FindMissingDeps(deps);
 
                 if (missing.Count > 0)
                 {
@@ -661,6 +739,8 @@ main{padding:18px 20px}
  <button class="ghost" onclick="showInstalled()">已安装</button>
  <button class="ghost" onclick="location.href='/api/export'">导出列表</button>
  <button class="ghost" onclick="document.getElementById('impf').click()">导入列表</button>
+ <button class="ghost" onclick="document.getElementById('zipf').click()">导入压缩包</button>
+ <input id="zipf" type="file" accept=".zip,.7z,.rar" style="display:none" onchange="importArchive(this)">
  <input id="impf" type="file" accept=".json,.txt" style="display:none" onchange="importList(this)">
  <button onclick="updateAll()">检查并更新全部</button>
  <button class="ghost" id="toggleTasks" onclick="toggleTasks()">下载列表 (0)</button>
@@ -715,6 +795,17 @@ async function pollTasks(){
 }
 (function(){const sel=document.getElementById('conc');for(let i=1;i<=16;i++){const o=document.createElement('option');o.value=i;o.textContent=i;if(i==(localStorage.sts2conc||8))o.selected=true;sel.appendChild(o)}})();
 const prompted=new Set();
+async function importArchive(inp){
+ const f=inp.files[0];if(!f)return;
+ const s=document.getElementById('status');s.textContent='正在导入 '+f.name+'…';
+ try{
+  const r=await fetch('/api/import-archive?name='+encodeURIComponent(f.name),{method:'POST',body:f});
+  const d=await r.json();
+  s.textContent=d.ok?('已导入 '+d.title+' 到 mods/'+d.folder):('导入失败：'+d.error);
+  if(d.ok){setTimeout(refreshInstalled,300);pollTasks();}
+ }catch(e){s.textContent='导入失败'}
+ inp.value='';
+}
 async function importList(inp){
  const f=inp.files[0];if(!f)return;
  const text=await f.text();
