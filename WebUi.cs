@@ -12,6 +12,7 @@ public class WebInstalled
     public string Folder { get; set; } = "";
     public string Version { get; set; } = "";
     public bool Manual { get; set; }
+    public bool Local { get; set; }
 }
 
 public class TaskInfo
@@ -171,14 +172,112 @@ public static class WebUi
                 case "/api/export":
                 {
                     var state = await EnsureInstalledAsync();
-                    var list = state.Values.Select(v => new { id = v.PublishedFileId, title = v.Title, version = v.ContentVersion }).ToList();
+                    var withLocal = req.QueryString["local"] == "1";
+                    var list = state.Values.Where(v => !string.IsNullOrEmpty(v.PublishedFileId))
+                        .Select(v => new { id = v.PublishedFileId, title = v.Title, version = v.ContentVersion }).ToList();
                     var json = System.Text.Json.JsonSerializer.Serialize(list, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-                    var bytes = Encoding.UTF8.GetBytes(json);
-                    ctx.Response.ContentType = "application/json; charset=utf-8";
-                    ctx.Response.AddHeader("Content-Disposition", "attachment; filename=\"sts2-mods.json\"");
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(bytes);
+
+                    if (!withLocal)
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(json);
+                        ctx.Response.ContentType = "application/json; charset=utf-8";
+                        ctx.Response.AddHeader("Content-Disposition", "attachment; filename=\"sts2-mods.json\"");
+                        ctx.Response.ContentLength64 = bytes.Length;
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    var knownDirs = state.Values.Select(v => v.Folder).Where(f => f.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var localDirs = Directory.GetDirectories(_modsDir).Select(Path.GetFileName).Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('.') && !knownDirs.Contains(n!)).Select(n => n!).ToList();
+                    var zipPath = Path.Combine(Path.GetTempPath(), "sts2-export-" + Guid.NewGuid().ToString("N") + ".zip");
+                    using (var za = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
+                    {
+                        var entry = za.CreateEntry("mods-list.json");
+                        using (var es = entry.Open()) { var b = Encoding.UTF8.GetBytes(json); es.Write(b, 0, b.Length); }
+                        foreach (var dir in localDirs)
+                        {
+                            var root = Path.Combine(_modsDir, dir);
+                            foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+                            {
+                                var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+                                var e = za.CreateEntry("local-mods/" + dir + "/" + rel);
+                                using var es = e.Open();
+                                using var fs = File.OpenRead(file);
+                                fs.CopyTo(es);
+                            }
+                        }
+                    }
+                    var zbytes = await File.ReadAllBytesAsync(zipPath);
+                    try { File.Delete(zipPath); } catch { }
+                    ctx.Response.ContentType = "application/zip";
+                    ctx.Response.AddHeader("Content-Disposition", "attachment; filename=\"sts2-mods.zip\"");
+                    ctx.Response.ContentLength64 = zbytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(zbytes);
                     ctx.Response.Close();
+                    Log($"导出压缩包：在线 {list.Count} 个，本地 {localDirs.Count} 个");
+                    return;
+                }
+                case "/api/import-bundle":
+                {
+                    var name = req.QueryString["name"] ?? "sts2-mods.zip";
+                    var tmp = Path.Combine(Path.GetTempPath(), "sts2b-" + Guid.NewGuid().ToString("N") + ".zip");
+                    using (var fs = File.Create(tmp))
+                        await req.InputStream.CopyToAsync(fs);
+                    int online = 0, local = 0;
+                    try
+                    {
+                        using var za = System.IO.Compression.ZipFile.OpenRead(tmp);
+                        foreach (var e in za.Entries)
+                        {
+                            var key = e.FullName.Replace('\\', '/');
+                            if (key.StartsWith("local-mods/") && !string.IsNullOrEmpty(e.Name))
+                            {
+                                var parts = key.Split('/', 3);
+                                if (parts.Length < 3) continue;
+                                var dest = Path.Combine(_modsDir, parts[1], parts[2].Replace('/', Path.DirectorySeparatorChar));
+                                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                                using var es = e.Open();
+                                using var ofs = File.Create(dest);
+                                es.CopyTo(ofs);
+                                local = Math.Max(local, 1);
+                            }
+                        }
+                        var jsonEntry = za.GetEntry("mods-list.json");
+                        if (jsonEntry != null)
+                        {
+                            using var sr = new StreamReader(jsonEntry.Open(), Encoding.UTF8);
+                            var text = await sr.ReadToEndAsync();
+                            var ids = new List<string>();
+                            try
+                            {
+                                using var doc = JsonDocument.Parse(text);
+                                foreach (var el in doc.RootElement.EnumerateArray())
+                                {
+                                    if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("id", out var i)) ids.Add(i.ToString());
+                                    else if (el.ValueKind == JsonValueKind.String) ids.Add(el.GetString()!);
+                                }
+                            }
+                            catch { }
+                            var st = await EnsureInstalledAsync();
+                            var todo = ids.Where(x => x.Length > 0 && !st.ContainsKey(x)).Distinct().ToList();
+                            foreach (var id in todo) StartInstallTask(id, 8);
+                            online = todo.Count;
+                        }
+                        var st2 = await EnsureInstalledAsync();
+                        var localCount = Directory.GetDirectories(_modsDir).Select(Path.GetFileName).Count(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('.') && !st2.Values.Any(v => string.Equals(v.Folder, n, StringComparison.OrdinalIgnoreCase)));
+                        local = localCount;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"导入压缩包清单失败：{ex}");
+                        try { File.Delete(tmp); } catch { }
+                        await WriteJsonAsync(ctx, new { ok = false, error = ex.Message });
+                        return;
+                    }
+                    try { File.Delete(tmp); } catch { }
+                    Log($"导入压缩包清单：在线 {online} 个，本地 {local} 个");
+                    await WriteJsonAsync(ctx, new { ok = true, count = online, local });
                     return;
                 }
                 case "/api/import":
@@ -264,7 +363,7 @@ public static class WebUi
                 case "/api/installed":
                 {
                     var inst = await GetInstalledAsync();
-                    await WriteJsonAsync(ctx, inst.Select(x => new { id = x.Id, title = x.Title, folder = x.Folder, version = x.Version, manual = x.Manual }));
+                    await WriteJsonAsync(ctx, inst.Select(x => new { id = x.Id, title = x.Title, folder = x.Folder, version = x.Version, manual = x.Manual, local = x.Local }));
                     return;
                 }
                 case "/api/install":
@@ -498,7 +597,10 @@ public static class WebUi
             SaveState(state);
         }
 
-        return state.Values.Select(v => new WebInstalled
+        var knownDirs = state.Values.Select(v => v.Folder).Where(f => f.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var localDirs = Directory.GetDirectories(_modsDir).Select(Path.GetFileName).Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('.') && !knownDirs.Contains(n!)).Select(n => n!).ToList();
+
+        var list = state.Values.Select(v => new WebInstalled
         {
             Id = v.PublishedFileId,
             Title = v.Title,
@@ -506,6 +608,16 @@ public static class WebUi
             Version = v.ContentVersion,
             Manual = string.IsNullOrEmpty(v.ContentVersion)
         }).ToList();
+        list.AddRange(localDirs.Select(d => new WebInstalled
+        {
+            Id = "",
+            Title = d,
+            Folder = d,
+            Version = "本地安装",
+            Manual = true,
+            Local = true
+        }));
+        return list;
     }
 
 
@@ -737,11 +849,11 @@ main{padding:18px 20px}
  <button class="ghost" onclick="go(page-1)">上一页</button>
  <button class="ghost" onclick="go(page+1)">下一页</button>
  <button class="ghost" onclick="showInstalled()">已安装</button>
- <button class="ghost" onclick="location.href='/api/export'">导出列表</button>
+ <button class="ghost" onclick="doExport()">导出列表</button>
  <button class="ghost" onclick="document.getElementById('impf').click()">导入列表</button>
  <button class="ghost" onclick="document.getElementById('zipf').click()">导入压缩包</button>
  <input id="zipf" type="file" accept=".zip,.7z,.rar" style="display:none" onchange="importArchive(this)">
- <input id="impf" type="file" accept=".json,.txt" style="display:none" onchange="importList(this)">
+ <input id="impf" type="file" accept=".json,.txt,.zip" style="display:none" onchange="importList(this)">
  <button onclick="updateAll()">检查并更新全部</button>
  <button class="ghost" id="toggleTasks" onclick="toggleTasks()">下载列表 (0)</button>
  <span id="status"></span>
@@ -806,13 +918,27 @@ async function importArchive(inp){
  }catch(e){s.textContent='导入失败'}
  inp.value='';
 }
+function doExport(){
+ const local=confirm('是否把无法在线安装的 mod（本地导入的）一起打包导出？\n确定：导出完整压缩包  取消：只导出在线清单');
+ location.href='/api/export'+(local?'?local=1':'');
+}
 async function importList(inp){
  const f=inp.files[0];if(!f)return;
+ const s=document.getElementById('status');
+ if(/\.zip$/i.test(f.name)){
+  s.textContent='正在导入 '+f.name+'…';
+  const r=await fetch('/api/import-bundle?name='+encodeURIComponent(f.name),{method:'POST',body:f});
+  const d=await r.json();
+  inp.value='';
+  s.textContent=d.ok?('导入 '+d.count+' 个在线 mod，'+d.local+' 个本地 mod'):('导入失败：'+d.error);
+  if(d.ok){refreshInstalled();toggleTasks(true);}
+  return;
+ }
  const text=await f.text();
  const r=await fetch('/api/import',{method:'POST',body:text});
  const d=await r.json();
  inp.value='';
- document.getElementById('status').textContent='导入 '+d.count+' 个待下载'+(d.skipped?'，跳过已装 '+d.skipped+' 个':'');
+ s.textContent='导入 '+d.count+' 个待下载'+(d.skipped?'，跳过已装 '+d.skipped+' 个':'');
  toggleTasks(true);
 }
 async function installDeps(id){
@@ -860,7 +986,7 @@ async function loadInstalled(){
  installed=new Set(arr.map(x=>x.id).filter(Boolean));
  try{const u=await fetch('/api/updates');updates=new Set(Object.keys(await u.json()));}catch(e){}
  if(lastItems.length)document.getElementById('list').innerHTML=lastItems.map(card).join('');
- document.getElementById('installed').innerHTML=arr.map(x=>`<div class="inst"><div><b>${esc(x.title)}</b> <span style="color:#8b949e">${esc(x.folder)}</span>${x.manual?' <span class="missing">手动安装</span>':''}</div><div style="color:#8b949e">${esc(x.version||'')}</div></div>`).join('')||'<div style="color:#8b949e">没有已安装的 MOD</div>';
+ document.getElementById('installed').innerHTML='<h2 style="font-size:14px;color:#8b949e;margin:0 0 8px">已安装的 MOD（'+arr.length+'）</h2>'+arr.map(x=>`<div class="inst"><div><b>${esc(x.title)}</b> <span style="color:#8b949e">mods/${esc(x.folder)}</span>${x.local?' <span class="missing">本地（无法在线安装）</span>':(x.manual?' <span class="missing">手动安装</span>':'')}</div><div style="color:#8b949e;font-size:12px">${esc(x.version||'')}</div></div>`).join('')||'<div style="color:#8b949e">没有已安装的 MOD</div>';
 }
 async function showInstalled(){
  const d=document.getElementById('installed');d.style.display=d.style.display==='none'?'block':'none';if(d.style.display==='block')await loadInstalled();
